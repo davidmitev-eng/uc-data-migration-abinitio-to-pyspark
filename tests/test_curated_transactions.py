@@ -109,3 +109,72 @@ def test_dml_decimal_precision(curated):
     dtypes = dict(curated.dtypes)
     assert dtypes["amount"] == "decimal(10,2)"
     assert dtypes["line_total"] == "decimal(8,2)"
+
+
+def test_cdc_hash_distinguishes_null_and_empty_values():
+    spark = build_spark("pytest-txn-hash-unit")
+    spark.sparkContext.setLogLevel("ERROR")
+    try:
+        base = spark.range(1).select(
+            F.lit("2024-01-15 11:47:12").cast("timestamp").alias("txn_timestamp"),
+            F.lit(1001).cast("long").alias("customer_id"),
+            F.lit(1).cast("int").alias("txn_type"),
+            F.lit("MERCHANT_A").alias("merchant_name"),
+            F.lit("Retail").alias("merchant_category"),
+            F.lit("10.00").cast("decimal(10,2)").alias("amount"),
+            F.lit(1).cast("int").alias("item_count"),
+            F.lit("SKU-100").alias("sku"),
+            F.lit(1).cast("int").alias("quantity"),
+            F.lit("10.00").cast("decimal(8,2)").alias("line_total"),
+            F.lit(None).cast("long").alias("original_txn_id"),
+            F.lit(None).cast("string").alias("refund_reason"),
+            F.lit("WEB").alias("channel"),
+        )
+
+        channel_null = (
+            curated_transactions.with_row_hash(
+                base.withColumn("channel", F.lit(None).cast("string"))
+            )
+            .select("row_hash")
+            .first()["row_hash"]
+        )
+        channel_empty = (
+            curated_transactions.with_row_hash(base.withColumn("channel", F.lit("")))
+            .select("row_hash")
+            .first()["row_hash"]
+        )
+        assert channel_null != channel_empty
+
+        original_null = (
+            curated_transactions.with_row_hash(
+                base.withColumn("original_txn_id", F.lit(None).cast("long"))
+            )
+            .select("row_hash")
+            .first()["row_hash"]
+        )
+        original_zero = (
+            curated_transactions.with_row_hash(
+                base.withColumn("original_txn_id", F.lit(0).cast("long"))
+            )
+            .select("row_hash")
+            .first()["row_hash"]
+        )
+        assert original_null != original_zero
+
+        reason_null = (
+            curated_transactions.with_row_hash(
+                base.withColumn("refund_reason", F.lit(None).cast("string"))
+            )
+            .select("row_hash")
+            .first()["row_hash"]
+        )
+        reason_empty = (
+            curated_transactions.with_row_hash(
+                base.withColumn("refund_reason", F.lit(""))
+            )
+            .select("row_hash")
+            .first()["row_hash"]
+        )
+        assert reason_null != reason_empty
+    finally:
+        spark.stop()

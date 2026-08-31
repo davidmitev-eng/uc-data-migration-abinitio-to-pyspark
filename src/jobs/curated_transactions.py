@@ -69,6 +69,21 @@ CDC_COMPARE_COLUMNS = [
 # Timestamps must render the way the legacy pandas str() rendering did, i.e. with
 # a space-separated second-precision format rather than Spark's default cast.
 CDC_TIMESTAMP_COLUMNS = {"txn_timestamp"}
+# pandas' astype(str) renders a missing value as a non-empty, dtype-dependent
+# sentinel, so a NULL and an empty string are distinct inputs to the legacy
+# hash. Reproduce that distinction per compare column.
+CDC_NUMERIC_COLUMNS = {
+    "customer_id",
+    "txn_type",
+    "amount",
+    "item_count",
+    "quantity",
+    "line_total",
+    "original_txn_id",
+}
+CDC_NULL_SENTINEL_NUMERIC = "nan"  # pandas float/NA -> 'nan'
+CDC_NULL_SENTINEL_TIMESTAMP = "NaT"  # pandas NaT -> 'NaT'
+CDC_NULL_SENTINEL_STRING = "None"  # pandas object None -> 'None'
 
 CURATED_COLUMNS = [
     "txn_id",
@@ -92,9 +107,14 @@ CURATED_COLUMNS = [
 def canonical_str(col_name: str) -> Column:
     """Render one compare column the way `CDCProcessor._row_hash` rendered it.
 
-    The legacy hash cast every compare value to str() before joining, so NULLs
-    must render as a value too: coalesce to "" because concat_ws would otherwise
-    silently skip a NULL and shift the joined string.
+    The legacy hash cast every compare value to str() before joining. NULLs must
+    therefore render as a non-empty, dtype-dependent sentinel so NULL and ""
+    hash differently; coalesce to the sentinel because concat_ws would otherwise
+    silently skip a NULL and shift the joined string. The exact pandas spelling
+    for a column that is all-NULL in the extract (original_txn_id,
+    refund_reason) is not recoverable from the estate because pandas' dtype for a
+    field that never appears is undefined. These sentinels reproduce the
+    distinction, not byte-identical legacy hash values.
     """
     col = F.col(col_name)
     rendered = (
@@ -102,15 +122,25 @@ def canonical_str(col_name: str) -> Column:
         if col_name in CDC_TIMESTAMP_COLUMNS
         else col.cast("string")
     )
-    return F.coalesce(rendered, F.lit(""))
+    sentinel = (
+        CDC_NULL_SENTINEL_TIMESTAMP
+        if col_name in CDC_TIMESTAMP_COLUMNS
+        else (
+            CDC_NULL_SENTINEL_NUMERIC
+            if col_name in CDC_NUMERIC_COLUMNS
+            else CDC_NULL_SENTINEL_STRING
+        )
+    )
+    return F.coalesce(rendered, F.lit(sentinel))
 
 
 def with_row_hash(df: DataFrame) -> DataFrame:
     """Add the CDC change-detection hash: md5 of the "||"-joined non-key columns.
 
-    Semantically equivalent to the legacy `CDCProcessor._row_hash`. Note that
-    pandas' str() rendering is not byte-identical to Spark's, so legacy hash
-    values are not directly comparable to these — only the semantics carry over.
+    Semantically equivalent to the legacy `CDCProcessor._row_hash`. The NULL
+    sentinels preserve the legacy distinction between NULL and "". The exact
+    pandas spelling for all-NULL columns cannot be recovered from the estate, so
+    legacy hash values are not directly byte-comparable to these.
     """
     return df.withColumn(
         "row_hash",
