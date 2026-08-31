@@ -115,6 +115,28 @@ def read_transactions(spark: SparkSession) -> DataFrame:
     return _read_delimited(spark, "transactions.dat", TRANSACTION_SCHEMA, "|")
 
 
+# order_items.dml, comma-delimited with variable-length nested arrays:
+#   record
+#     decimal(",") order_id;
+#     decimal(",") item_count;
+#     string(",")[item_count] item_names;
+#     decimal(",")[item_count] item_quantities;
+#     string("\n") order_status;
+#   end;
+#
+# SOURCE-PARITY DIVERGENCE (flagged, not fixed): the estate has no extract in
+# this layout. The only order extract (data/raw/orders.dat) is flat and
+# pipe-delimited (order_id string "ORD-...", customer_id, order_date,
+# order_status, item_count, amount, currency) — it carries item_count but no
+# item_names/item_quantities arrays, its order_id is a string (the DML declares
+# decimal), its delimiter is "|" (the DML declares ","), and it has extra
+# fields the DML does not declare. order_items.dml also declares no null(...)
+# default clauses, so there are no defaults to reproduce. The conversion
+# therefore reads the extract that exists (via read_orders) and preserves the
+# DML's per-item target shape without fabricating values for the unsourced
+# array fields (they are NULL) — see src/jobs/int_order_items.py.
+
+
 def trimmed(df: DataFrame) -> DataFrame:
     """Trim string columns — Ab Initio fixed/delimited reads do not pad here, but
     this guards against stray whitespace from hand-edited extracts."""

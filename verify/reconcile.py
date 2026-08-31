@@ -177,6 +177,174 @@ class Reconciler:
             )
         )
 
+    def _order_items_skip(self, name: str) -> bool:
+        if self._target_exists("intermediate", "order_items"):
+            return False
+        self.results.append(
+            CheckResult(name, "SKIP", "intermediate.order_items not produced yet")
+        )
+        return True
+
+    def check_order_items_completeness(self):
+        """One row per item: target row count must equal SUM(item_count) over the
+        source extract, and every order with item_count > 0 must be covered
+        (an order_items.dml zero-length vector yields zero item rows)."""
+        if self._order_items_skip("order_items_completeness"):
+            return
+        src = dml.read_orders(self.spark)
+        expected_rows = src.agg(F.sum("item_count")).collect()[0][0] or 0
+        expected_orders = src.where(F.col("item_count") > 0).count()
+        tgt = self._read_target("intermediate", "order_items")
+        actual_rows = tgt.count()
+        actual_orders = tgt.select("order_id").distinct().count()
+        ok = expected_rows == actual_rows and expected_orders == actual_orders
+        self.results.append(
+            CheckResult(
+                "order_items_completeness",
+                "PASS" if ok else "FAIL",
+                f"source SUM(item_count) = {expected_rows}, item rows = {actual_rows}; "
+                f"orders with items = {expected_orders}, distinct target orders = {actual_orders}",
+                {
+                    "expected_rows": int(expected_rows),
+                    "actual_rows": actual_rows,
+                    "expected_orders": expected_orders,
+                    "actual_orders": actual_orders,
+                },
+            )
+        )
+
+    def check_order_items_control_total(self):
+        """Numeric tie-out: SUM(item_ordinal) over the target must equal the
+        source's SUM over orders of item_count*(item_count+1)/2 (the sum of a
+        1..item_count vector's ordinals)."""
+        if self._order_items_skip("order_items_control_total"):
+            return
+        expected = (
+            (
+                dml.read_orders(self.spark)
+                .agg(
+                    F.sum(
+                        (F.col("item_count") * (F.col("item_count") + 1) / 2).cast(
+                            "long"
+                        )
+                    )
+                )
+                .collect()[0][0]
+            )
+            or 0
+        )
+        actual = (
+            (
+                self._read_target("intermediate", "order_items")
+                .agg(F.sum("item_ordinal"))
+                .collect()[0][0]
+            )
+            or 0
+        )
+        ok = expected == actual
+        self.results.append(
+            CheckResult(
+                "order_items_control_total",
+                "PASS" if ok else "FAIL",
+                f"source SUM(item_count*(item_count+1)/2) = {expected}, "
+                f"target SUM(item_ordinal) = {actual}",
+                {"expected": int(expected), "actual": int(actual)},
+            )
+        )
+
+    def check_order_items_ordinal_parity(self):
+        """Per order, ordinals must be exactly the 1..item_count vector positions:
+        distinct, min 1, max item_count, count item_count."""
+        if self._order_items_skip("order_items_ordinal_parity"):
+            return
+        src = dml.read_orders(self.spark).select("order_id", "item_count")
+        tgt = (
+            self._read_target("intermediate", "order_items")
+            .groupBy("order_id")
+            .agg(
+                F.count("*").alias("n"),
+                F.countDistinct("item_ordinal").alias("n_distinct"),
+                F.min("item_ordinal").alias("o_min"),
+                F.max("item_ordinal").alias("o_max"),
+            )
+        )
+        joined = src.join(tgt, "order_id", "full_outer")
+        bad = joined.where(
+            ~(
+                (
+                    (F.col("item_count") > 0)
+                    & (F.col("n") == F.col("item_count"))
+                    & (F.col("n_distinct") == F.col("item_count"))
+                    & (F.col("o_min") == 1)
+                    & (F.col("o_max") == F.col("item_count"))
+                )
+                | ((F.col("item_count") == 0) & F.col("n").isNull())
+            )
+            | F.col("item_count").isNull()
+        ).count()
+        ok = bad == 0
+        self.results.append(
+            CheckResult(
+                "order_items_ordinal_parity",
+                "PASS" if ok else "FAIL",
+                f"{bad} order(s) whose item ordinals diverge from the 1..item_count vector",
+                {"mismatched_orders": bad},
+            )
+        )
+
+    def check_order_items_status_parity(self):
+        """order_status must be carried verbatim from the extract on every item
+        row (order_items.dml declares a plain string("\\n") with no null(...)
+        default and the conversion applies no recasing)."""
+        if self._order_items_skip("order_items_status_parity"):
+            return
+        src = dml.trimmed(dml.read_orders(self.spark)).select(
+            "order_id", F.col("order_status").alias("src_status")
+        )
+        tgt = self._read_target("intermediate", "order_items").select(
+            "order_id", "order_status"
+        )
+        bad = (
+            tgt.join(src, "order_id", "left")
+            .where(
+                F.col("src_status").isNull()
+                | F.col("order_status").isNull()
+                | (F.col("order_status") != F.col("src_status"))
+            )
+            .count()
+        )
+        ok = bad == 0
+        self.results.append(
+            CheckResult(
+                "order_items_status_parity",
+                "PASS" if ok else "FAIL",
+                f"{bad} item row(s) whose order_status diverges from the source extract",
+                {"mismatched_rows": bad},
+            )
+        )
+
+    def check_order_items_unsourced_fields_parity(self):
+        """Flagged divergence (see src/common/dml.py): the flat order extract
+        carries no item_names/item_quantities arrays, so those DML fields must
+        be NULL on every row — never fabricated."""
+        if self._order_items_skip("order_items_unsourced_fields_parity"):
+            return
+        fabricated = (
+            self._read_target("intermediate", "order_items")
+            .where(F.col("item_name").isNotNull() | F.col("item_quantity").isNotNull())
+            .count()
+        )
+        ok = fabricated == 0
+        self.results.append(
+            CheckResult(
+                "order_items_unsourced_fields_parity",
+                "PASS" if ok else "FAIL",
+                f"{fabricated} item row(s) with fabricated item_name/item_quantity "
+                f"(extract carries no item arrays; fields must stay NULL)",
+                {"fabricated_rows": fabricated},
+            )
+        )
+
     def check_transactions_channel_parity(self):
         """Live-converted control: the curated transactions table must apply the
         DML default channel = null("UNKNOWN") — a blank source channel becomes the
@@ -213,6 +381,11 @@ class Reconciler:
         self.check_orders_completeness()
         self.check_orders_control_total()
         self.check_orders_daily_parity()
+        self.check_order_items_completeness()
+        self.check_order_items_control_total()
+        self.check_order_items_ordinal_parity()
+        self.check_order_items_status_parity()
+        self.check_order_items_unsourced_fields_parity()
         self.check_transactions_channel_parity()
         self.spark.stop()
         return all(r.status != "FAIL" for r in self.results)
