@@ -82,6 +82,11 @@ TRANSACTION_SCHEMA = StructType(
     ]
 )
 
+# transaction_detail.dml null(...) clauses: a blank delimited field is read by Ab
+# Initio as the empty string, and the null(...) clause substitutes these defaults.
+TXN_MERCHANT_NAME_DEFAULT = ""  # string(",", null("")) merchant_name
+TXN_CHANNEL_DEFAULT = "UNKNOWN"  # string("\n", null("UNKNOWN")) channel
+
 
 def _read_delimited(
     spark: SparkSession, filename: str, schema: StructType, sep: str
