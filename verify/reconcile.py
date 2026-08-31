@@ -308,6 +308,7 @@ class Reconciler:
             tgt.join(src, "order_id", "left")
             .where(
                 F.col("src_status").isNull()
+                | F.col("order_status").isNull()
                 | (F.col("order_status") != F.col("src_status"))
             )
             .count()
