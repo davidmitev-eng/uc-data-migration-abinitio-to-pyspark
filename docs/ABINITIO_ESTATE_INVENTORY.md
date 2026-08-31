@@ -169,8 +169,11 @@ passes `BATCH_DATE` to every step.
 | 4 Production rollover | `prod_rollover_orders.mp` | `orders_prod.pset` *(missing)* | `BATCH_DATE` |
 
 Only phase 1 checks `RC` and aborts; because each `air sandbox run` is piped to
-`tee`, `$?` reflects `tee`, so that guard never fires on graph failure —
-abort behaviour depends entirely on `set -e` / `AI_ERROR_ACTION=ABORT`.
+`tee`, the pipeline's status is `tee`'s, so both that guard and `set -e` are blind
+to graph failure — the shell always proceeds to the next phase. Aborting on error
+can only come from inside the Ab Initio runtime (`AI_ERROR_ACTION=ABORT`), which
+does not restore the masked shell status, so a failed graph never stops the
+wrapper.
 
 ### `scripts/run_customer_cdc.ksh`
 AutoSys job `JOB_CUSTOMER_CDC`, every 4 hours. `set -e`, log dir
@@ -205,8 +208,12 @@ defaults (listed in §1).
 | `AUDIT_TABLE` | `AUDIT.CUSTOMER_CHANGES` |
 | `RETENTION_DAYS` | `90` |
 
-`TARGET_TABLE` and `AUDIT_TABLE` are consumed by steps 3 and 4, whose own PSETs
-are absent — the single template covers the whole customer chain.
+`TARGET_TABLE` and `AUDIT_TABLE` name the step 3 and step 4 targets, but the
+wrapper passes those steps their own PSETs (`customer_apply.pset`,
+`customer_audit.pset`), and both are absent from the repo. `pset_manager.py`
+falls back only from an environment override to the template of the *same* name,
+so nothing makes `customer_cdc.pset` supply steps 3 and 4 — their parameters are
+simply missing from the estate.
 
 ### `orders_staging.pset` → `load_staging_orders.mp` (ph.3)
 | Key | Value |
@@ -252,7 +259,7 @@ nested-array flattening → custom PySpark job.
 | Customer CDC detect (step 2) | previous + current snapshot | inserts/updates/deletes | `customer.dml` | **procedural** | Compare Records by Key on `customer_id`, hash over `HASH_COLUMNS`, 3 ports | `src/jobs/cdc_customers.py` (planned) |
 | Customer apply (step 3) | CDC output | `STAGING.CUSTOMER_MASTER` | `customer.dml` | **procedural** | per-delta-class upsert (MERGE semantics) | part of `cdc_customers.py` |
 | Customer audit (step 4) | CDC output | `AUDIT.CUSTOMER_CHANGES` | `customer.dml` | set-based | append with run timestamp | not yet converted |
-| Transaction detail | transactions extract (`transaction_detail.dml`) | curated transactions | `transaction_detail.dml` | **procedural** | nested `merchant_info`, `record[item_count]` array flatten, conditional `refund_details`, `null(...)` defaults | `src/jobs/stg_transactions.py` (planned) |
+| Transaction detail | transactions extract (`transaction_detail.dml`) | curated transactions | `transaction_detail.dml` | **procedural** | nested `merchant_info`, `record[item_count]` array flatten, conditional `refund_details`, `null(...)` defaults | `src/jobs/curated_transactions.py` |
 | Account balance / status / packed account | `/data/*` (no extract in repo) | — | `account_balance.dml`, `account_status.dml`, `packed_account.dml` | set-based (balance/status), **procedural** (packed) | packed/zoned decimal needs byte-level decode; `void` fillers must be dropped | **unmapped** — no job, no schema, no raw data |
 
 ## 7. Cross-check against the existing migration reference
@@ -270,8 +277,9 @@ Divergences and gaps found:
    only recoverable from the wrappers, PSETs and the two Python emulators.
 2. **Order layout mismatch.** `orders_staging.pset` binds
    `DML_FILE=dml/order_items.dml` (`decimal order_id`, variable-length
-   `item_names[]` / `item_quantities[]`), but both extracts
-   (`data/sample/orders.dat`, `data/raw/orders.dat`) are a flat 7-field
+   `item_names[]` / `item_quantities[]`), but the only orders extracts available
+   (`data/sample/orders.dat` in the estate, `data/raw/orders.dat` in this repo)
+   are a flat 7-field
    pipe-delimited layout (`ORD-2024-0001|1049|2024-01-21|CANCELLED|4|99.96|USD`),
    and `ORDER_SCHEMA` in `src/common/dml.py` models that flat layout with
    `order_id: StringType`. No DML file in the estate describes the actual orders
