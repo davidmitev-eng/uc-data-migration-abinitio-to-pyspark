@@ -73,14 +73,19 @@ TRANSACTION_SCHEMA = StructType(
         StructField("txn_type", IntegerType(), True),
         StructField("merchant_name", StringType(), True),
         StructField("merchant_category", StringType(), True),
-        StructField("amount", DecimalType(12, 2), True),
+        StructField("amount", DecimalType(10, 2), True),  # decimal("10.2")
         StructField("item_count", IntegerType(), True),
         StructField("sku", StringType(), True),
         StructField("quantity", IntegerType(), True),
-        StructField("line_total", DecimalType(12, 2), True),
+        StructField("line_total", DecimalType(8, 2), True),  # decimal("8.2")
         StructField("channel", StringType(), True),
     ]
 )
+
+# transaction_detail.dml null(...) clauses: a blank delimited field is read by Ab
+# Initio as the empty string, and the null(...) clause substitutes these defaults.
+TXN_MERCHANT_NAME_DEFAULT = ""  # string(",", null("")) merchant_name
+TXN_CHANNEL_DEFAULT = "UNKNOWN"  # string("\n", null("UNKNOWN")) channel
 
 
 def _read_delimited(

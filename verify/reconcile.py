@@ -177,6 +177,76 @@ class Reconciler:
             )
         )
 
+    def check_transactions_completeness(self):
+        """Flattening line_items must not lose or fan out transactions: one curated
+        row per source line item, and every source txn_id still present."""
+        if not self._target_exists("curated", "transactions"):
+            self.results.append(
+                CheckResult(
+                    "transactions_completeness",
+                    "SKIP",
+                    "curated.transactions not produced yet",
+                )
+            )
+            return
+        src = dml.read_transactions(self.spark)
+        # The extract carries one line item per record, so the in-scope population
+        # is one curated row per source record (see the job docstring).
+        expected_rows = src.count()
+        expected_txns = src.select("txn_id").distinct().count()
+        tgt = self._read_target("curated", "transactions")
+        actual_rows = tgt.count()
+        actual_txns = tgt.select("txn_id").distinct().count()
+        ok = expected_rows == actual_rows and expected_txns == actual_txns
+        self.results.append(
+            CheckResult(
+                "transactions_completeness",
+                "PASS" if ok else "FAIL",
+                f"source records = {expected_rows} / txn_ids = {expected_txns}, "
+                f"curated rows = {actual_rows} / txn_ids = {actual_txns}",
+                {
+                    "expected_rows": expected_rows,
+                    "actual_rows": actual_rows,
+                    "expected_txns": expected_txns,
+                    "actual_txns": actual_txns,
+                },
+            )
+        )
+
+    def check_transactions_control_total(self):
+        """SUM(merchant_info.amount) per transaction must tie out to the source.
+        Summed over distinct txn_id because the transaction-level amount is
+        repeated on every exploded line-item row."""
+        if not self._target_exists("curated", "transactions"):
+            self.results.append(
+                CheckResult(
+                    "transactions_control_total",
+                    "SKIP",
+                    "curated.transactions not produced yet",
+                )
+            )
+            return
+        src_total = (
+            dml.read_transactions(self.spark).agg(F.sum("amount")).collect()[0][0]
+        )
+        tgt_total = (
+            self._read_target("curated", "transactions")
+            .groupBy("txn_id")
+            .agg(F.first("amount").alias("amount"))
+            .agg(F.sum("amount"))
+            .collect()[0][0]
+        )
+        ok = src_total == tgt_total
+        self.results.append(
+            CheckResult(
+                "transactions_control_total",
+                "PASS" if ok else "FAIL",
+                f"source SUM(amount) = {src_total}, "
+                f"curated SUM(amount per txn) = {tgt_total}",
+                {"expected": str(src_total), "actual": str(tgt_total)},
+            )
+        )
+
     def check_transactions_channel_parity(self):
         """Live-converted control: the curated transactions table must apply the
         DML default channel = null("UNKNOWN") — a blank source channel becomes the
@@ -207,13 +277,203 @@ class Reconciler:
             )
         )
 
+    def check_transactions_channel_domain_parity(self):
+        """Per-value parity, not just absence of NULLs: each source channel value
+        must carry its own count into the curated table, with blanks counted under
+        the DML default 'UNKNOWN'."""
+        if not self._target_exists("curated", "transactions"):
+            self.results.append(
+                CheckResult(
+                    "transactions_channel_domain_parity",
+                    "SKIP",
+                    "curated.transactions not produced yet",
+                )
+            )
+            return
+        src = (
+            dml.read_transactions(self.spark)
+            .withColumn(
+                "channel",
+                F.when(
+                    F.col("channel").isNull() | (F.trim(F.col("channel")) == ""),
+                    F.lit(dml.TXN_CHANNEL_DEFAULT),
+                ).otherwise(F.col("channel")),
+            )
+            .groupBy("channel")
+            .agg(
+                F.countDistinct("txn_id").alias("src_txns"),
+                F.count(F.lit(1)).alias("src_rows"),
+            )
+        )
+        tgt = (
+            self._read_target("curated", "transactions")
+            .groupBy("channel")
+            .agg(
+                F.countDistinct("txn_id").alias("tgt_txns"),
+                F.count(F.lit(1)).alias("tgt_rows"),
+            )
+        )
+        n_bad = (
+            src.join(tgt, "channel", "full_outer")
+            .where(
+                (
+                    F.coalesce(F.col("src_txns"), F.lit(-1))
+                    != F.coalesce(F.col("tgt_txns"), F.lit(-1))
+                )
+                | (
+                    F.coalesce(F.col("src_rows"), F.lit(-1))
+                    != F.coalesce(F.col("tgt_rows"), F.lit(-1))
+                )
+            )
+            .count()
+        )
+        ok = n_bad == 0
+        self.results.append(
+            CheckResult(
+                "transactions_channel_domain_parity",
+                "PASS" if ok else "FAIL",
+                f"{n_bad} channel value(s) diverge between source and curated",
+                {"mismatched_channels": n_bad},
+            )
+        )
+
+    def check_transactions_merchant_default_parity(self):
+        """The DML declares merchant_name as string(",", null("")): a blank source
+        merchant_name is the empty string, never NULL."""
+        if not self._target_exists("curated", "transactions"):
+            self.results.append(
+                CheckResult(
+                    "transactions_merchant_default_parity",
+                    "SKIP",
+                    "curated.transactions not produced yet",
+                )
+            )
+            return
+        nulls = (
+            self._read_target("curated", "transactions")
+            .where(F.col("merchant_name").isNull())
+            .count()
+        )
+        ok = nulls == 0
+        self.results.append(
+            CheckResult(
+                "transactions_merchant_default_parity",
+                "PASS" if ok else "FAIL",
+                f"{nulls} row(s) with NULL merchant_name "
+                f"(expected the DML default '')",
+                {"null_merchant_names": nulls},
+            )
+        )
+
+    def check_transactions_type_class_parity(self):
+        """Each txn_type class (1 = sale, 2 = refund) must carry its source
+        transaction count through the flatten unchanged."""
+        if not self._target_exists("curated", "transactions"):
+            self.results.append(
+                CheckResult(
+                    "transactions_type_class_parity",
+                    "SKIP",
+                    "curated.transactions not produced yet",
+                )
+            )
+            return
+        src = (
+            dml.read_transactions(self.spark)
+            .groupBy("txn_type")
+            .agg(
+                F.countDistinct("txn_id").alias("src_txns"),
+                F.count(F.lit(1)).alias("src_rows"),
+            )
+        )
+        tgt = (
+            self._read_target("curated", "transactions")
+            .groupBy("txn_type")
+            .agg(
+                F.countDistinct("txn_id").alias("tgt_txns"),
+                F.count(F.lit(1)).alias("tgt_rows"),
+            )
+        )
+        n_bad = (
+            src.join(tgt, "txn_type", "full_outer")
+            .where(
+                (
+                    F.coalesce(F.col("src_txns"), F.lit(-1))
+                    != F.coalesce(F.col("tgt_txns"), F.lit(-1))
+                )
+                | (
+                    F.coalesce(F.col("src_rows"), F.lit(-1))
+                    != F.coalesce(F.col("tgt_rows"), F.lit(-1))
+                )
+            )
+            .count()
+        )
+        ok = n_bad == 0
+        self.results.append(
+            CheckResult(
+                "transactions_type_class_parity",
+                "PASS" if ok else "FAIL",
+                f"{n_bad} txn_type class(es) diverge between source and curated",
+                {"mismatched_types": n_bad},
+            )
+        )
+
+    def check_transactions_line_item_parity(self):
+        """Per transaction, the flattened line items must reproduce the source
+        line_total and quantity value-for-value (no rounding, no re-derivation)."""
+        if not self._target_exists("curated", "transactions"):
+            self.results.append(
+                CheckResult(
+                    "transactions_line_item_parity",
+                    "SKIP",
+                    "curated.transactions not produced yet",
+                )
+            )
+            return
+        src = dml.read_transactions(self.spark).select(
+            "txn_id",
+            F.col("sku").alias("src_sku"),
+            F.col("quantity").alias("src_qty"),
+            F.col("line_total").alias("src_line_total"),
+        )
+        tgt = self._read_target("curated", "transactions").select(
+            "txn_id",
+            F.col("line_item_seq"),
+            F.col("sku").alias("tgt_sku"),
+            F.col("quantity").alias("tgt_qty"),
+            F.col("line_total").alias("tgt_line_total"),
+        )
+        joined = src.join(tgt, "txn_id", "full_outer")
+        n_bad = joined.where(
+            ~(
+                (F.col("line_item_seq") == 1)
+                & F.col("src_sku").eqNullSafe(F.col("tgt_sku"))
+                & F.col("src_qty").eqNullSafe(F.col("tgt_qty"))
+                & F.col("src_line_total").eqNullSafe(F.col("tgt_line_total"))
+            )
+        ).count()
+        ok = n_bad == 0
+        self.results.append(
+            CheckResult(
+                "transactions_line_item_parity",
+                "PASS" if ok else "FAIL",
+                f"{n_bad} line item(s) diverge from the source extract",
+                {"mismatched_line_items": n_bad},
+            )
+        )
+
     # ------------------------------------------------------------------- driver
     def run(self) -> bool:
         self.check_customers_completeness()
         self.check_orders_completeness()
         self.check_orders_control_total()
         self.check_orders_daily_parity()
+        self.check_transactions_completeness()
+        self.check_transactions_control_total()
         self.check_transactions_channel_parity()
+        self.check_transactions_channel_domain_parity()
+        self.check_transactions_merchant_default_parity()
+        self.check_transactions_type_class_parity()
+        self.check_transactions_line_item_parity()
         self.spark.stop()
         return all(r.status != "FAIL" for r in self.results)
 
