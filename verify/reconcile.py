@@ -300,18 +300,30 @@ class Reconciler:
                 ).otherwise(F.col("channel")),
             )
             .groupBy("channel")
-            .agg(F.countDistinct("txn_id").alias("src_txns"))
+            .agg(
+                F.countDistinct("txn_id").alias("src_txns"),
+                F.count(F.lit(1)).alias("src_rows"),
+            )
         )
         tgt = (
             self._read_target("curated", "transactions")
             .groupBy("channel")
-            .agg(F.countDistinct("txn_id").alias("tgt_txns"))
+            .agg(
+                F.countDistinct("txn_id").alias("tgt_txns"),
+                F.count(F.lit(1)).alias("tgt_rows"),
+            )
         )
         n_bad = (
             src.join(tgt, "channel", "full_outer")
             .where(
-                F.coalesce(F.col("src_txns"), F.lit(-1))
-                != F.coalesce(F.col("tgt_txns"), F.lit(-1))
+                (
+                    F.coalesce(F.col("src_txns"), F.lit(-1))
+                    != F.coalesce(F.col("tgt_txns"), F.lit(-1))
+                )
+                | (
+                    F.coalesce(F.col("src_rows"), F.lit(-1))
+                    != F.coalesce(F.col("tgt_rows"), F.lit(-1))
+                )
             )
             .count()
         )
@@ -368,18 +380,30 @@ class Reconciler:
         src = (
             dml.read_transactions(self.spark)
             .groupBy("txn_type")
-            .agg(F.countDistinct("txn_id").alias("src_txns"))
+            .agg(
+                F.countDistinct("txn_id").alias("src_txns"),
+                F.count(F.lit(1)).alias("src_rows"),
+            )
         )
         tgt = (
             self._read_target("curated", "transactions")
             .groupBy("txn_type")
-            .agg(F.countDistinct("txn_id").alias("tgt_txns"))
+            .agg(
+                F.countDistinct("txn_id").alias("tgt_txns"),
+                F.count(F.lit(1)).alias("tgt_rows"),
+            )
         )
         n_bad = (
             src.join(tgt, "txn_type", "full_outer")
             .where(
-                F.coalesce(F.col("src_txns"), F.lit(-1))
-                != F.coalesce(F.col("tgt_txns"), F.lit(-1))
+                (
+                    F.coalesce(F.col("src_txns"), F.lit(-1))
+                    != F.coalesce(F.col("tgt_txns"), F.lit(-1))
+                )
+                | (
+                    F.coalesce(F.col("src_rows"), F.lit(-1))
+                    != F.coalesce(F.col("tgt_rows"), F.lit(-1))
+                )
             )
             .count()
         )

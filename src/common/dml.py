@@ -73,11 +73,11 @@ TRANSACTION_SCHEMA = StructType(
         StructField("txn_type", IntegerType(), True),
         StructField("merchant_name", StringType(), True),
         StructField("merchant_category", StringType(), True),
-        StructField("amount", DecimalType(12, 2), True),
+        StructField("amount", DecimalType(10, 2), True),  # decimal("10.2")
         StructField("item_count", IntegerType(), True),
         StructField("sku", StringType(), True),
         StructField("quantity", IntegerType(), True),
-        StructField("line_total", DecimalType(12, 2), True),
+        StructField("line_total", DecimalType(8, 2), True),  # decimal("8.2")
         StructField("channel", StringType(), True),
     ]
 )
