@@ -259,7 +259,7 @@ nested-array flattening → custom PySpark job.
 | Customer CDC detect (step 2) | previous + current snapshot | inserts/updates/deletes | `customer.dml` | **procedural** | Compare Records by Key on `customer_id`, hash over `HASH_COLUMNS`, 3 ports | `src/jobs/cdc_customers.py` (planned) |
 | Customer apply (step 3) | CDC output | `STAGING.CUSTOMER_MASTER` | `customer.dml` | **procedural** | per-delta-class upsert (MERGE semantics) | part of `cdc_customers.py` |
 | Customer audit (step 4) | CDC output | `AUDIT.CUSTOMER_CHANGES` | `customer.dml` | set-based | append with run timestamp | not yet converted |
-| Transaction detail | transactions extract (`transaction_detail.dml`) | curated transactions | `transaction_detail.dml` | **procedural** | nested `merchant_info`, `record[item_count]` array flatten, conditional `refund_details`, `null(...)` defaults | `src/jobs/curated_transactions.py` |
+| Transaction detail | transactions extract (`transaction_detail.dml`) | curated transactions | `transaction_detail.dml` | **procedural** | nested `merchant_info`, `record[item_count]` array flatten, conditional `refund_details`, `null(...)` defaults | `src/jobs/curated_transactions.py` (converted in PR #2, not on `main` yet) |
 | Account balance / status / packed account | `/data/*` (no extract in repo) | — | `account_balance.dml`, `account_status.dml`, `packed_account.dml` | set-based (balance/status), **procedural** (packed) | packed/zoned decimal needs byte-level decode; `void` fillers must be dropped | **unmapped** — no job, no schema, no raw data |
 
 ## 7. Cross-check against the existing migration reference
