@@ -177,6 +177,85 @@ class Reconciler:
             )
         )
 
+    def check_transactions_completeness(self):
+        """Live-converted control: the curated transactions table must hold exactly
+        one row per source line-item row (no loss, no extra fan-out). The extract is
+        the already-flattened form of transaction_detail.dml (the record[item_count]
+        line items fanned out, header fields repeated), so the row count is compared
+        line-item to line-item, and the distinct txn_id count is compared as well —
+        a correct flatten preserves the header (transaction) population while the
+        row count equals the number of line items. SKIPs until the transactions
+        pipeline is converted."""
+        if not self._target_exists("curated", "transactions"):
+            self.results.append(
+                CheckResult(
+                    "transactions_completeness",
+                    "SKIP",
+                    "curated.transactions not produced yet (live conversion target)",
+                )
+            )
+            return
+        source = dml.read_transactions(self.spark)
+        curated = self._read_target("curated", "transactions")
+        expected_rows = source.count()
+        actual_rows = curated.count()
+        expected_txns = source.select("txn_id").distinct().count()
+        actual_txns = curated.select("txn_id").distinct().count()
+        ok = expected_rows == actual_rows and expected_txns == actual_txns
+        self.results.append(
+            CheckResult(
+                "transactions_completeness",
+                "PASS" if ok else "FAIL",
+                f"source line-item rows = {expected_rows} ({expected_txns} txn_ids), "
+                f"curated rows = {actual_rows} ({actual_txns} txn_ids)",
+                {
+                    "expected_rows": expected_rows,
+                    "actual_rows": actual_rows,
+                    "expected_txns": expected_txns,
+                    "actual_txns": actual_txns,
+                },
+            )
+        )
+
+    def check_transactions_control_total(self):
+        """Live-converted control: SUM(amount) and SUM(line_total) over the curated
+        transactions table must tie out exactly to the source extract. SKIPs until
+        the transactions pipeline is converted."""
+        if not self._target_exists("curated", "transactions"):
+            self.results.append(
+                CheckResult(
+                    "transactions_control_total",
+                    "SKIP",
+                    "curated.transactions not produced yet (live conversion target)",
+                )
+            )
+            return
+        src_amount, src_line_total = (
+            dml.read_transactions(self.spark)
+            .agg(F.sum("amount"), F.sum("line_total"))
+            .collect()[0]
+        )
+        cur_amount, cur_line_total = (
+            self._read_target("curated", "transactions")
+            .agg(F.sum("amount"), F.sum("line_total"))
+            .collect()[0]
+        )
+        ok = src_amount == cur_amount and src_line_total == cur_line_total
+        self.results.append(
+            CheckResult(
+                "transactions_control_total",
+                "PASS" if ok else "FAIL",
+                f"source SUM(amount) = {src_amount}, curated SUM(amount) = {cur_amount}; "
+                f"SUM(line_total) {src_line_total} vs {cur_line_total}",
+                {
+                    "expected_amount": str(src_amount),
+                    "actual_amount": str(cur_amount),
+                    "expected_line_total": str(src_line_total),
+                    "actual_line_total": str(cur_line_total),
+                },
+            )
+        )
+
     def check_transactions_channel_parity(self):
         """Live-converted control: the curated transactions table must apply the
         DML default channel = null("UNKNOWN") — a blank source channel becomes the
@@ -213,6 +292,8 @@ class Reconciler:
         self.check_orders_completeness()
         self.check_orders_control_total()
         self.check_orders_daily_parity()
+        self.check_transactions_completeness()
+        self.check_transactions_control_total()
         self.check_transactions_channel_parity()
         self.spark.stop()
         return all(r.status != "FAIL" for r in self.results)
